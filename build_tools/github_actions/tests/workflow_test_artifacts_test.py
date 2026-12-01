@@ -1,6 +1,7 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -13,81 +14,117 @@ import pytest
 from workflow_utils import WORKFLOWS_DIR, load_workflow
 
 SOURCE_ROOT = WORKFLOWS_DIR.parents[1]
-GENERATOR_PATH = Path("build_tools/github_actions/fetch_test_configurations.py")
 sys.path.insert(0, str(SOURCE_ROOT / "build_tools"))
 
 from fetch_artifacts import S3Backend, WorkflowOutputRoot
 import install_rocm_from_artifacts as installer
 
 
-def _run_workflow_configure_step(
+def _run_configure_script(
     source: Path, output: Path, scope: str, **env: str
 ) -> subprocess.CompletedProcess[str]:
-    configure = load_workflow(WORKFLOWS_DIR / "test_artifacts.yml")["jobs"][
-        "configure_test_matrix"
-    ]
-    step = next(step for step in configure["steps"] if step.get("id") == "configure")
-    assert step["shell"] == "python"
-    assert step["env"]["TEST_SCOPE"] == "${{ inputs.test_scope }}"
-    assert step["env"]["SANITY_CHECK_ONLY_FOR_FAMILY"] == (
-        "${{ inputs.sanity_check_only_for_family }}"
-    )
-    assert step["env"]["GENERIC_TEST_LABEL_OVERRIDES"] == (
-        "${{ inputs.generic_test_label_overrides }}"
-    )
+    script_env = {
+        **os.environ,
+        "AMDGPU_FAMILIES": "",
+        "AMDGPU_TARGETS": "",
+        "BUILD_VARIANT": "release",
+        "CI_CONFIG_PATH": "",
+        "GENERIC_TEST_LABEL_OVERRIDES": "",
+        "GITHUB_OUTPUT": str(output),
+        "PROJECTS_TO_TEST": "rocgdb-cpu",
+        "SANITY_CHECK_ONLY_FOR_FAMILY": "false",
+        "SKIP_STAGES": "",
+        "TEST_LABELS": "[]",
+        "TEST_RUNS_ON": "",
+        "TEST_RUNS_ON_CPU": "linux-cpu",
+        "TEST_TYPE": "standard",
+        **env,
+    }
     return subprocess.run(
-        [sys.executable, "-c", step["run"]],
+        [
+            sys.executable,
+            str(SOURCE_ROOT / "build_tools/github_actions/configure_test_artifacts.py"),
+            "--source-dir",
+            str(source),
+            "--test-scope",
+            scope,
+            "--test-runs-on",
+            script_env["TEST_RUNS_ON"],
+            "--test-runs-on-cpu",
+            script_env["TEST_RUNS_ON_CPU"],
+            "--sanity-check-only-for-family",
+            script_env["SANITY_CHECK_ONLY_FOR_FAMILY"],
+        ],
         cwd=source,
-        env={
-            **os.environ,
-            "AMDGPU_FAMILIES": "",
-            "AMDGPU_TARGETS": "",
-            "BUILD_VARIANT": "release",
-            "CI_CONFIG_PATH": "",
-            "GENERIC_TEST_LABEL_OVERRIDES": "",
-            "GITHUB_OUTPUT": str(output),
-            "PROJECTS_TO_TEST": "rocgdb-cpu",
-            "SANITY_CHECK_ONLY_FOR_FAMILY": "false",
-            "SKIP_STAGES": "",
-            "TEST_LABELS": "[]",
-            "TEST_PLATFORM": "linux",
-            "TEST_RUNS_ON": "",
-            "TEST_RUNS_ON_CPU": "linux-cpu",
-            "TEST_SCOPE": scope,
-            "TEST_TYPE": "standard",
-            **env,
-        },
+        env=script_env,
         text=True,
         capture_output=True,
         timeout=30,
     )
 
 
-@pytest.mark.parametrize("scope", ["all", "family", "generic"])
-def test_workflow_checks_explicit_scope_against_checked_out_generator(
-    tmp_path: Path, scope: str
-) -> None:
-    generator = tmp_path / GENERATOR_PATH
-    generator.parent.mkdir(parents=True)
-    # Model a checkout with the legacy CLI, which ignores unknown arguments.
-    generator.write_text(
-        "import argparse, os\n"
-        "from pathlib import Path\n"
-        "parser = argparse.ArgumentParser()\n"
-        "parser.add_argument('--platform')\n"
-        "parser.parse_known_args()\n"
-        "Path(os.environ['GITHUB_OUTPUT']).write_text('platform=linux\\n')\n",
-        encoding="utf-8",
+def test_workflow_runs_its_own_helper_against_the_selected_source() -> None:
+    steps = load_workflow(WORKFLOWS_DIR / "test_artifacts.yml")["jobs"][
+        "configure_test_matrix"
+    ]["steps"]
+    source_checkouts = [
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/checkout@")
+        and step.get("with", {}).get("path", ".") == "."
+    ]
+    (source_checkout,) = source_checkouts
+    assert source_checkout["with"]["repository"] == (
+        "${{ inputs.repository || github.repository }}"
     )
-    output = tmp_path / "output"
-    result = _run_workflow_configure_step(tmp_path, output, scope)
-    if scope == "all":
-        assert result.returncode == 0, result.stderr
-        assert output.read_text(encoding="utf-8") == "platform=linux\n"
-    else:
-        assert result.returncode != 0
-        assert f"does not support test_scope={scope!r}" in result.stderr
-        assert not output.exists()
+    assert source_checkout["with"]["ref"] == "${{ inputs.ref }}"
+
+    helper_checkout = next(
+        step for step in steps if step.get("with", {}).get("path") == ".workflow-tools"
+    )
+    assert helper_checkout["uses"].startswith("actions/checkout@")
+    assert helper_checkout["with"]["repository"] == "${{ job.workflow_repository }}"
+    assert helper_checkout["with"]["ref"] == "${{ job.workflow_sha }}"
+    assert helper_checkout["with"]["persist-credentials"] is False
+    assert helper_checkout["with"]["sparse-checkout"] == (
+        "build_tools/github_actions/configure_test_artifacts.py"
+    )
+    assert helper_checkout["with"]["sparse-checkout-cone-mode"] is False
+
+    configure = next(step for step in steps if step.get("id") == "configure")
+    assert steps.index(source_checkout) < steps.index(helper_checkout)
+    assert steps.index(helper_checkout) < steps.index(configure)
+    for name in (
+        "TEST_SCOPE",
+        "TEST_RUNS_ON",
+        "TEST_RUNS_ON_CPU",
+        "SANITY_CHECK_ONLY_FOR_FAMILY",
+        "GENERIC_TEST_LABEL_OVERRIDES",
+    ):
+        assert configure["env"][name] == "${{ inputs." + name.lower() + " }}"
+    assert "TEST_PLATFORM" not in configure["env"]
+
+    command = shlex.split(configure["run"].replace("\\\n", " "))
+    assert command[0] == "python"
+    assert Path(command[1]).as_posix() == (
+        ".workflow-tools/build_tools/github_actions/configure_test_artifacts.py"
+    )
+    parser = argparse.ArgumentParser()
+    for name in (
+        "source-dir",
+        "test-scope",
+        "test-runs-on",
+        "test-runs-on-cpu",
+        "sanity-check-only-for-family",
+    ):
+        parser.add_argument(f"--{name}", required=True)
+    assert vars(parser.parse_args(command[2:])) == {
+        "source_dir": "$GITHUB_WORKSPACE",
+        "test_scope": "$TEST_SCOPE",
+        "test_runs_on": "$TEST_RUNS_ON",
+        "test_runs_on_cpu": "$TEST_RUNS_ON_CPU",
+        "sanity_check_only_for_family": "$SANITY_CHECK_ONLY_FOR_FAMILY",
+    }
 
 
 @pytest.mark.parametrize(
@@ -102,7 +139,7 @@ def test_workflow_rejects_invalid_family_before_emitting_matrix(
     tmp_path: Path, family: str, error: str
 ) -> None:
     output = tmp_path / "output"
-    result = _run_workflow_configure_step(
+    result = _run_configure_script(
         SOURCE_ROOT,
         output,
         "family",
@@ -119,7 +156,7 @@ def test_workflow_rejects_generic_sanity_only_before_emitting_matrix(
     tmp_path: Path,
 ) -> None:
     output = tmp_path / "output"
-    result = _run_workflow_configure_step(
+    result = _run_configure_script(
         SOURCE_ROOT, output, "generic", SANITY_CHECK_ONLY_FOR_FAMILY="true"
     )
     assert result.returncode != 0
@@ -137,7 +174,7 @@ def test_generic_workflow_trims_skipped_stage_names(
     tmp_path: Path, skip_stages: str
 ) -> None:
     output = tmp_path / "output"
-    result = _run_workflow_configure_step(
+    result = _run_configure_script(
         SOURCE_ROOT,
         output,
         "generic",
@@ -149,6 +186,61 @@ def test_generic_workflow_trims_skipped_stage_names(
         line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
     )
     assert json.loads(outputs["components"]) == []
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ([["test:rocgdb-cpu"]], {"rocgdb-cpu"}),
+        ([None], {"hipfile"}),
+        ([None, ["test:rocgdb-cpu"]], {"hipfile", "rocgdb-cpu"}),
+        ([[], ["test:rocgdb-cpu"]], {"hipfile", "rocgdb-cpu"}),
+    ],
+    ids=["family-override", "inherit-global", "union-families", "unfiltered-family"],
+)
+def test_generic_workflow_selects_effective_family_labels(
+    tmp_path: Path, overrides: list[list[str] | None], expected: set[str]
+) -> None:
+    output = tmp_path / "output"
+    result = _run_configure_script(
+        SOURCE_ROOT,
+        output,
+        "generic",
+        PROJECTS_TO_TEST="rocgdb-cpu,hipfile",
+        TEST_LABELS='["test:hipfile"]',
+        GENERIC_TEST_LABEL_OVERRIDES=json.dumps(overrides),
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
+    )
+    components = json.loads(outputs["components"])
+    assert {component["job_name"] for component in components} == expected
+
+
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ("[", "Invalid GENERIC_TEST_LABEL_OVERRIDES JSON"),
+        ("{}", "must be a list of label lists or nulls"),
+        ('["test:hipfile"]', "must be a list of label lists or nulls"),
+        ("[[1]]", "must be a list of label lists or nulls"),
+    ],
+    ids=["invalid-json", "not-a-list", "not-a-label-list", "non-string-label"],
+)
+def test_generic_workflow_rejects_invalid_overrides_before_emitting_matrix(
+    tmp_path: Path, overrides: str, error: str
+) -> None:
+    output = tmp_path / "output"
+    result = _run_configure_script(
+        SOURCE_ROOT,
+        output,
+        "generic",
+        GENERIC_TEST_LABEL_OVERRIDES=overrides,
+    )
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(
@@ -223,7 +315,7 @@ def test_generic_workflow_passes_effective_artifact_family_to_installer(
     assert "--amdgpu-targets=${AMDGPU_TARGETS}" in download["run"]
 
     output_path = tmp_path / "output"
-    result = _run_workflow_configure_step(
+    result = _run_configure_script(
         SOURCE_ROOT,
         output_path,
         "generic",

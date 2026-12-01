@@ -332,11 +332,10 @@ _rocgdb_common = {
 # "linux_cpu_runner: True" routes a component to the configured CPU test pool.
 # CPU tests run per family by default, as miopen-dbsync needs each family's
 # artifacts. Set "run_per_family: False" for a CPU test of generic artifacts,
-# such as rocgdb-cpu and hipfile. Multi-arch callers run these tests once per
-# build in a separate generic invocation using the global tier. Linux CI
-# selects a generic component if any test-eligible family's effective labels
-# select it. Standalone callers can use the default "all" scope to retain
-# single-call selection.
+# such as rocgdb-cpu and hipfile. Callers can use the generic scope to run these
+# tests once per build. Generic label overrides select a component if any
+# supplied family's effective labels select it. Standalone callers can use
+# the default "all" scope to retain single-call selection.
 # Generic tests require CPU routing and cannot set family-specific filters
 # or failure expectations. "multi_gpu_runner" routes to multi-GPU machines.
 #
